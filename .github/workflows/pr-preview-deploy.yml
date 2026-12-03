@@ -1,0 +1,101 @@
+# Publish the site built by pr-preview.yml at https://<pr>.ceph.io, and
+# remove it when the PR closes. The www host's nginx already serves
+# /opt/www/<name> as <name>.ceph.io.
+#
+# Needs, in the repo settings:
+#   vars.PREVIEW_HOST         user@host to rsync to
+#   secrets.PREVIEW_SSH_KEY   private key, restricted on the host with
+#                             command="rrsync /opt/www" in authorized_keys
+#   secrets.PREVIEW_KNOWN_HOSTS  the host's ssh known_hosts line
+#
+# Like the old Jenkins job, only PRs from members/collaborators or with
+# the ci-approved label are published. After adding the label, re-run the
+# pr-preview workflow.
+name: pr-preview-deploy
+
+on:
+  workflow_run:
+    workflows: [pr-preview]
+    types: [completed]
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+concurrency:
+  group: pr-preview-deploy-${{ github.event.workflow_run.head_sha || github.event.pull_request.number }}
+
+jobs:
+  deploy:
+    if: >-
+      vars.PREVIEW_HOST != '' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check the PR
+        id: pr
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # The artifact comes from untrusted code; trust the number only
+          # if that PR's head is the commit that was built.
+          pr=$(cat site/.pr-number)
+          rm site/.pr-number
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "bad PR number: $pr"; exit 1; }
+          gh api "repos/$GH_REPO/pulls/$pr" > pr.json
+          if [ "$(jq -r .head.sha pr.json)" != "$HEAD_SHA" ]; then
+            echo "PR $pr has moved on from $HEAD_SHA; skipping"
+            exit 0
+          fi
+          if ! jq -e '(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+                      or any(.labels[]; .name == "ci-approved")' pr.json > /dev/null; then
+            echo "PR $pr needs the ci-approved label to be published"
+            exit 0
+          fi
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+      - name: Publish
+        if: steps.pr.outputs.number
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HOST: ${{ vars.PREVIEW_HOST }}
+          SSH_KEY: ${{ secrets.PREVIEW_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PREVIEW_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          install -m 600 <(echo "$SSH_KEY") ~/.ssh/id
+          echo "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          rsync -a --delete-after -e "ssh -i $HOME/.ssh/id" site/ "$HOST:$PR/"
+          gh pr comment "$PR" --edit-last --create-if-none \
+            --body "Site preview for ${HEAD_SHA:0:8}: https://$PR.ceph.io"
+          echo "https://$PR.ceph.io" >> "$GITHUB_STEP_SUMMARY"
+  remove:
+    if: vars.PREVIEW_HOST != '' && github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove the preview
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HOST: ${{ vars.PREVIEW_HOST }}
+          SSH_KEY: ${{ secrets.PREVIEW_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PREVIEW_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          install -m 600 <(echo "$SSH_KEY") ~/.ssh/id
+          echo "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # rrsync allows no rm: sync an empty dir, deleting only $PR/
+          mkdir empty
+          rsync -a --delete --include="/$PR/***" --exclude='*' \
+            -e "ssh -i $HOME/.ssh/id" empty/ "$HOST:./"
